@@ -1,6 +1,7 @@
 """Tests for the MERALCO residential bills PDF parser."""
 
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -9,15 +10,21 @@ import pdfplumber
 import pytest
 
 from src.parser import (
+    RATES_ARCHIVE_URL,
+    ArchiveIndex,
+    MeralcoRatesResult,
     ParsedRate,
     PdfRow,
     _cleanup_old_pdfs,
     _extract_billing_date,
+    _get_cache_path,
+    _parse_single_month,
     compute_rate_changes,
     download_pdf,
+    fetch_rates_archive,
     get_meralco_rates,
-    get_pdf_url,
     parse_generation_charge,
+    parse_rates_archive,
     parse_residential_bills,
 )
 
@@ -27,6 +34,28 @@ FIXTURE_BILLS_FEB = os.path.join(FIXTURE_DIR, "02-2026_residential_bills.pdf")
 # Nov 2025 fixture: regression for the multi-line VAT cell format that
 # broke parsing in commit 8db84eb. Keep until MERALCO drops the format.
 FIXTURE_BILLS_NOV_2025 = os.path.join(FIXTURE_DIR, "11-2025_residential_bills.pdf")
+# Dec 2026 fixture: first layout with a stray "1.1056" above the title.
+FIXTURE_BILLS_DEC_2026 = os.path.join(FIXTURE_DIR, "12-2026_residential_bills.pdf")
+FIXTURE_BILLS_NOV_2026 = os.path.join(FIXTURE_DIR, "11-2026_residential_bills.pdf")
+FIXTURE_ARCHIVE_HTML = os.path.join(FIXTURE_DIR, "rates_archive.html")
+
+DEC_2026_URL = (
+    "https://www.meralco.com.ph/uploads/documents/"
+    "12-2026-Residential-Bills.pdf?v=1796976168"
+)
+NOV_2026_URL = (
+    "https://www.meralco.com.ph/uploads/documents/"
+    "11-2026-Residential-Bills-1.pdf?v=1794557170"
+)
+OCT_2026_URL = (
+    "https://www.meralco.com.ph/uploads/documents/source-delta/2026-10-25/"
+    "5afca4c86acee54e324a937c7481894500ae62aa0a92140d65f6a0e6ea943f79.pdf"
+    "?v=1793354026"
+)
+SEP_2026_URL = (
+    "https://www.meralco.com.ph/uploads/documents/regulatory/rates/2026-09/"
+    "09-2026-residential-bills.pdf?v=1790785709"
+)
 
 EXPECTED_KWH_LEVELS = [
     50,
@@ -56,25 +85,114 @@ def _load_rows(pdf_path: str) -> list[PdfRow]:
         return rows
 
 
+def _read(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def _archive_html() -> str:
+    return _read(FIXTURE_ARCHIVE_HTML).decode("utf-8")
+
+
 # -------------------------------------------------------------------
-# get_pdf_url
+# parse_rates_archive
 # -------------------------------------------------------------------
 
 
-def test_get_pdf_url_march_2026() -> None:
-    dt = datetime(2026, 3, 15)
-    assert (
-        get_pdf_url(dt)
-        == "https://meralcomain.s3.ap-southeast-1.amazonaws.com/2026-03/03-2026_residential_bills.pdf"
-    )
+class TestParseRatesArchive:
+    def test_maps_months_to_absolute_urls(self) -> None:
+        assert parse_rates_archive(_archive_html(), RATES_ARCHIVE_URL) == {
+            (2026, 12): DEC_2026_URL,
+            (2026, 11): NOV_2026_URL,
+            (2026, 10): OCT_2026_URL,
+            (2026, 9): SEP_2026_URL,
+        }
+
+    def test_ignores_other_categories(self) -> None:
+        urls = parse_rates_archive(_archive_html(), RATES_ARCHIVE_URL).values()
+        assert not [u for u in urls if "GC-Table" in u or "Rate-Schedule" in u]
+
+    def test_only_other_categories_returns_empty(self) -> None:
+        html = """
+        <li data-rates-archive-document data-category="generation" data-year="2026">
+          <h3><a href="/uploads/documents/12-2026-GC-Table.pdf?v=1">December 2026</a></h3>
+        </li>
+        """
+        assert parse_rates_archive(html, RATES_ARCHIVE_URL) == {}
+
+    def test_ignores_links_outside_the_heading(self) -> None:
+        html = """
+        <li data-rates-archive-document data-category="typical-consumption-level">
+          <a href="/other.pdf">December 2026</a>
+          <h3><a href="/uploads/a.pdf?v=2">December 2026</a></h3>
+        </li>
+        """
+        assert parse_rates_archive(html, RATES_ARCHIVE_URL) == {
+            (2026, 12): "https://www.meralco.com.ph/uploads/a.pdf?v=2"
+        }
+
+    def test_skips_entries_without_a_month_label(self) -> None:
+        html = """
+        <li data-rates-archive-document data-category="typical-consumption-level">
+          <h3><a href="/uploads/a.pdf">Typical bills</a></h3>
+        </li>
+        """
+        assert parse_rates_archive(html, RATES_ARCHIVE_URL) == {}
+
+    def test_first_entry_wins_for_duplicate_months(self) -> None:
+        html = """
+        <li data-category="typical-consumption-level">
+          <h3><a href="/new.pdf">December 2026</a></h3>
+        </li>
+        <li data-category="typical-consumption-level">
+          <h3><a href="/old.pdf">December 2026</a></h3>
+        </li>
+        """
+        assert parse_rates_archive(html, RATES_ARCHIVE_URL) == {
+            (2026, 12): "https://www.meralco.com.ph/new.pdf"
+        }
+
+    def test_empty_page_returns_empty(self) -> None:
+        assert parse_rates_archive("", RATES_ARCHIVE_URL) == {}
 
 
-def test_get_pdf_url_february_2026() -> None:
-    dt = datetime(2026, 2, 1)
-    assert (
-        get_pdf_url(dt)
-        == "https://meralcomain.s3.ap-southeast-1.amazonaws.com/2026-02/02-2026_residential_bills.pdf"
-    )
+# -------------------------------------------------------------------
+# fetch_rates_archive (mocked)
+# -------------------------------------------------------------------
+
+
+class TestFetchRatesArchive:
+    def test_success(self) -> None:
+        mock_response = MagicMock()
+        mock_response.read.return_value = _read(FIXTURE_ARCHIVE_HTML)
+        mock_response.__enter__.return_value = mock_response
+
+        with patch(
+            "src.parser.urllib.request.urlopen", return_value=mock_response
+        ) as mock_urlopen:
+            archive = fetch_rates_archive()
+
+        assert archive is not None
+        assert archive[(2026, 12)] == DEC_2026_URL
+        assert mock_urlopen.call_args.args[0] == RATES_ARCHIVE_URL
+
+    def test_network_failure_returns_none(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with patch("src.parser.urllib.request.urlopen", side_effect=OSError("boom")):
+            assert fetch_rates_archive() is None
+        assert "rates archive" in caplog.text
+
+    def test_page_without_documents_returns_none(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        mock_response = MagicMock()
+        mock_response.read.return_value = b"<html><body>Maintenance</body></html>"
+        mock_response.__enter__.return_value = mock_response
+
+        with patch("src.parser.urllib.request.urlopen", return_value=mock_response):
+            assert fetch_rates_archive() is None
+        assert "typical-consumption-level" in caplog.text
 
 
 # -------------------------------------------------------------------
@@ -130,6 +248,28 @@ class TestParseResidentialBills:
         row_200 = next(r for r in result if r["kwh"] == 200)
         assert row_200["rate"] == 13.4702
 
+    def test_dec_2026_all_levels(self) -> None:
+        result = parse_residential_bills(_load_rows(FIXTURE_BILLS_DEC_2026))
+        assert [r["kwh"] for r in result] == EXPECTED_KWH_LEVELS
+
+    @pytest.mark.parametrize(
+        ("kwh", "expected"),
+        [
+            (200, 15.5903),
+            (300, 15.8990),
+            (400, 16.2095),
+            (500, 16.7752),
+            (1000, 16.7843),
+        ],
+    )
+    def test_dec_2026_published_rates(self, kwh: int, expected: float) -> None:
+        result = parse_residential_bills(_load_rows(FIXTURE_BILLS_DEC_2026))
+        assert next(r["rate"] for r in result if r["kwh"] == kwh) == expected
+
+    def test_nov_2026_200_kwh(self) -> None:
+        result = parse_residential_bills(_load_rows(FIXTURE_BILLS_NOV_2026))
+        assert next(r["rate"] for r in result if r["kwh"] == 200) == 15.5510
+
 
 # -------------------------------------------------------------------
 # parse_generation_charge
@@ -143,6 +283,7 @@ class TestParseGenerationCharge:
             (FIXTURE_BILLS_MAR, 7.8607),
             (FIXTURE_BILLS_FEB, 7.6398),
             (FIXTURE_BILLS_NOV_2025, 7.9),
+            (FIXTURE_BILLS_DEC_2026, 11.4943),
         ],
     )
     def test_matches_published_generation_charge(
@@ -248,12 +389,14 @@ class TestExtractBillingDate:
         extractor returns None and `_parse_single_month` should fall back to
         extract_text() to recover the date.
         """
-        from src.parser import _parse_single_month
-
-        with open(FIXTURE_BILLS_NOV_2025, "rb") as f:
-            parsed = _parse_single_month(f.read())
+        parsed = _parse_single_month(_read(FIXTURE_BILLS_NOV_2025))
         assert parsed is not None
         assert parsed["billing_date"] == "11/2025"
+
+    def test_dec_2026_ignores_stray_number_above_title(self) -> None:
+        parsed = _parse_single_month(_read(FIXTURE_BILLS_DEC_2026))
+        assert parsed is not None
+        assert parsed["billing_date"] == "12/2026"
 
     def test_returns_none_for_empty_rows(self) -> None:
         assert _extract_billing_date([]) is None
@@ -306,91 +449,230 @@ class TestDownloadPdf:
 
 
 # -------------------------------------------------------------------
+# _get_cache_path
+# -------------------------------------------------------------------
+
+
+class TestGetCachePath:
+    @pytest.mark.parametrize(
+        "url", [DEC_2026_URL, NOV_2026_URL, OCT_2026_URL, SEP_2026_URL]
+    )
+    def test_name_is_a_safe_pdf_filename(
+        self, url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("src.parser.PDF_CACHE_DIR", str(tmp_path))
+        path = Path(_get_cache_path(url))
+        assert path.parent == tmp_path
+        assert path.suffix == ".pdf"
+        assert re.fullmatch(r"[A-Za-z0-9._-]+", path.name)
+
+    def test_keeps_the_readable_stem(self) -> None:
+        name = os.path.basename(_get_cache_path(DEC_2026_URL))
+        assert name.startswith("12-2026-Residential-Bills-")
+
+    def test_changes_when_version_query_changes(self) -> None:
+        bumped = DEC_2026_URL.replace("v=1796976168", "v=1796999999")
+        assert _get_cache_path(DEC_2026_URL) != _get_cache_path(bumped)
+
+    def test_stable_for_the_same_url(self) -> None:
+        assert _get_cache_path(DEC_2026_URL) == _get_cache_path(DEC_2026_URL)
+
+    def test_same_filename_in_different_folders_does_not_collide(self) -> None:
+        assert _get_cache_path("https://x.com/a/bills.pdf") != _get_cache_path(
+            "https://x.com/b/bills.pdf"
+        )
+
+
+# -------------------------------------------------------------------
 # _cleanup_old_pdfs
 # -------------------------------------------------------------------
 
 
 class TestCleanupOldPdfs:
-    def test_removes_old_pdfs(
+    def test_removes_everything_but_the_kept_urls(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr("src.parser.PDF_CACHE_DIR", str(tmp_path))
-        (tmp_path / "01-2026_residential_bills.pdf").write_bytes(b"old")
-        (tmp_path / "02-2026_residential_bills.pdf").write_bytes(b"prev")
-        (tmp_path / "03-2026_residential_bills.pdf").write_bytes(b"current")
+        kept = [_get_cache_path(DEC_2026_URL), _get_cache_path(NOV_2026_URL)]
+        stale = [
+            _get_cache_path(OCT_2026_URL),
+            _get_cache_path(DEC_2026_URL.replace("v=1796976168", "v=1")),
+            str(tmp_path / "10-2026_residential_bills.pdf"),
+            str(tmp_path / "12-2026-Residential-Bills.pdf?v=1796976168"),
+        ]
+        for path in kept + stale:
+            Path(path).write_bytes(b"pdf")
 
-        _cleanup_old_pdfs(
-            [
-                "https://x.com/02-2026_residential_bills.pdf",
-                "https://x.com/03-2026_residential_bills.pdf",
-            ]
+        _cleanup_old_pdfs([DEC_2026_URL, NOV_2026_URL])
+
+        assert sorted(os.listdir(tmp_path)) == sorted(
+            os.path.basename(path) for path in kept
         )
 
-        remaining = sorted(os.listdir(tmp_path))
-        assert remaining == [
-            "02-2026_residential_bills.pdf",
-            "03-2026_residential_bills.pdf",
-        ]
+    def test_missing_cache_dir_is_a_no_op(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("src.parser.PDF_CACHE_DIR", str(tmp_path / "missing"))
+        _cleanup_old_pdfs([DEC_2026_URL])
 
 
 # -------------------------------------------------------------------
 # get_meralco_rates (integration)
 # -------------------------------------------------------------------
 
+ARCHIVE: ArchiveIndex = {
+    (2026, 12): DEC_2026_URL,
+    (2026, 11): NOV_2026_URL,
+    (2026, 10): OCT_2026_URL,
+}
+PDF_BY_URL = {
+    DEC_2026_URL: FIXTURE_BILLS_DEC_2026,
+    NOV_2026_URL: FIXTURE_BILLS_NOV_2026,
+}
+
+
+def _run(
+    now: datetime,
+    archive: ArchiveIndex | None,
+    pdfs: dict[str, str] | None = None,
+) -> tuple[MeralcoRatesResult, MagicMock, MagicMock]:
+    """Run get_meralco_rates with the clock, archive page and downloads faked."""
+    fixtures = PDF_BY_URL if pdfs is None else pdfs
+
+    def fake_download(url: str) -> bytes | None:
+        return _read(fixtures[url]) if url in fixtures else None
+
+    with (
+        patch("src.parser.datetime") as mock_datetime,
+        patch("src.parser.fetch_rates_archive", return_value=archive) as mock_fetch,
+        patch("src.parser.download_pdf", side_effect=fake_download) as mock_download,
+        patch("src.parser._cleanup_old_pdfs") as mock_cleanup,
+    ):
+        mock_datetime.now.return_value = now
+        result = get_meralco_rates()
+
+    mock_fetch.assert_called_once_with()
+    return result, mock_download, mock_cleanup
+
 
 class TestGetMeralcoRates:
-    @patch("src.parser.download_pdf")
-    def test_success_with_real_pdfs(self, mock_download: MagicMock) -> None:
-        with open(FIXTURE_BILLS_MAR, "rb") as f:
-            mar_bytes = f.read()
-        with open(FIXTURE_BILLS_FEB, "rb") as f:
-            feb_bytes = f.read()
-
-        def side_effect(url: str) -> bytes | None:
-            if "03-2026" in url:
-                return mar_bytes
-            if "02-2026" in url:
-                return feb_bytes
-            return None
-
-        mock_download.side_effect = side_effect
-
-        with patch("src.parser.datetime") as mock_datetime:
-            mock_datetime.now.return_value = datetime(2026, 3, 15)
-            mock_datetime.strptime = datetime.strptime
-            result = get_meralco_rates()
+    def test_december_2026(self) -> None:
+        result, mock_download, mock_cleanup = _run(datetime(2026, 12, 18), ARCHIVE)
 
         assert result["success"] is True
-        assert result["date"] == "03/2026"
+        assert result["error"] is None
+        assert result["warning"] is None
+        assert result["date"] == "12/2026"
+        assert result["generation_charge"] == 11.4943
+        assert result["meta"]["source"] == DEC_2026_URL
         data = result["data"]
         assert data is not None
-        assert len(data) == 15
+        assert [e["kwh"] for e in data] == EXPECTED_KWH_LEVELS
+        rates = {e["kwh"]: e["rate"] for e in data}
+        assert rates[200] == 15.5903
+        assert rates[300] == 15.8990
+        assert rates[400] == 16.2095
+        assert rates[500] == 16.7752
+        assert rates[1000] == 16.7843
         entry_200 = next(e for e in data if e["kwh"] == 200)
-        assert entry_200["rate"] == 13.8161
-        assert entry_200["rate_change"] == round(13.8161 - 13.1734, 4)
+        assert entry_200["rate_change"] == 0.0393
         assert entry_200["trend"] == "up"
-        assert result["generation_charge"] == 7.8607
+        assert [c.args[0] for c in mock_download.call_args_list] == [
+            DEC_2026_URL,
+            NOV_2026_URL,
+        ]
+        mock_cleanup.assert_called_once_with([DEC_2026_URL, NOV_2026_URL])
 
-    @patch("src.parser.download_pdf")
-    def test_current_month_fails_falls_back(self, mock_download: MagicMock) -> None:
-        call_count = [0]
+    def test_current_month_not_listed_falls_back(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        archive: ArchiveIndex = {(2026, 12): DEC_2026_URL, (2026, 11): NOV_2026_URL}
+        result, _, _ = _run(datetime(2027, 1, 5), archive)
 
-        def side_effect(url: str) -> bytes | None:
-            call_count[0] += 1
-            if call_count[0] <= 1:
-                return None
-            with open(FIXTURE_BILLS_MAR, "rb") as f:
-                return f.read()
-
-        mock_download.side_effect = side_effect
-        result = get_meralco_rates()
         assert result["success"] is True
+        assert result["date"] == "12/2026"
+        assert result["warning"] == (
+            "January 2027 rates not yet available. Using December 2026 rates instead."
+        )
+        data = result["data"]
+        assert data is not None
+        assert next(e for e in data if e["kwh"] == 200)["rate_change"] == 0.0393
+        assert "January 2027" in caplog.text
+
+    def test_current_month_download_fails_falls_back(self) -> None:
+        archive: ArchiveIndex = {**ARCHIVE, (2027, 1): "https://x.com/jan.pdf?v=1"}
+        result, _, _ = _run(datetime(2027, 1, 5), archive)
+
+        assert result["success"] is True
+        assert result["date"] == "12/2026"
         assert result["warning"] is not None
 
-    @patch("src.parser.download_pdf")
-    def test_both_months_fail(self, mock_download: MagicMock) -> None:
-        mock_download.return_value = None
-        result = get_meralco_rates()
+    def test_comparison_month_missing_gives_null_changes(self) -> None:
+        result, _, mock_cleanup = _run(
+            datetime(2026, 12, 18), {(2026, 12): DEC_2026_URL}
+        )
+
+        assert result["success"] is True
+        data = result["data"]
+        assert data is not None
+        assert all(e["rate_change"] is None and e["trend"] is None for e in data)
+        mock_cleanup.assert_called_once_with([DEC_2026_URL])
+
+    def test_both_months_missing(self) -> None:
+        result, mock_download, mock_cleanup = _run(
+            datetime(2027, 3, 1), {(2026, 12): DEC_2026_URL}
+        )
+
         assert result["success"] is False
-        assert result["error"] is not None
+        assert result["error"] == (
+            "Could not find rate information for current or previous month"
+        )
+        assert result["data"] is None
+        assert result["date"] is None
         assert result["generation_charge"] is None
+        mock_download.assert_not_called()
+        mock_cleanup.assert_not_called()
+
+    def test_archive_page_failure(self) -> None:
+        result, mock_download, mock_cleanup = _run(datetime(2026, 12, 18), None)
+
+        assert result["success"] is False
+        assert result["error"] == "Could not load the MERALCO rates archive page"
+        assert result["warning"] is None
+        assert result["data"] is None
+        assert result["date"] is None
+        assert result["generation_charge"] is None
+        assert result["meta"]["source"] is None
+        mock_download.assert_not_called()
+        mock_cleanup.assert_not_called()
+
+    def test_pdf_for_a_different_month_is_rejected(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The archive links December to a PDF whose title says November."""
+        result, _, _ = _run(
+            datetime(2026, 12, 18),
+            ARCHIVE,
+            {
+                DEC_2026_URL: FIXTURE_BILLS_NOV_2026,
+                NOV_2026_URL: FIXTURE_BILLS_NOV_2026,
+            },
+        )
+
+        assert result["success"] is True
+        assert result["date"] == "11/2026"
+        assert result["warning"] is not None
+        assert result["meta"]["source"] == NOV_2026_URL
+        assert "expected 12/2026" in caplog.text
+
+    def test_mismatched_comparison_month_is_not_used(self) -> None:
+        result, _, _ = _run(
+            datetime(2026, 12, 18),
+            ARCHIVE,
+            {DEC_2026_URL: FIXTURE_BILLS_DEC_2026, NOV_2026_URL: FIXTURE_BILLS_MAR},
+        )
+
+        assert result["success"] is True
+        data = result["data"]
+        assert data is not None
+        assert all(e["rate_change"] is None for e in data)
