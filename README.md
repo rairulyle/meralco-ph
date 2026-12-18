@@ -158,7 +158,7 @@ rest:
   ],
   "meta": {
     "timestamp": "2026-03-24T02:09:08.653424",
-    "source": "https://meralcomain.s3.ap-southeast-1.amazonaws.com/2026-03/03-2026_residential_bills.pdf"
+    "source": "https://www.meralco.com.ph/uploads/documents/legacy-documents/v2/unclassified/69/meralco-doc-69f1b65b2efc9062.pdf?v=1788353784"
   }
 }
 ```
@@ -179,7 +179,7 @@ rest:
   },
   "meta": {
     "timestamp": "2026-03-24T02:09:08.653424",
-    "source": "https://meralcomain.s3.ap-southeast-1.amazonaws.com/2026-03/03-2026_residential_bills.pdf"
+    "source": "https://www.meralco.com.ph/uploads/documents/legacy-documents/v2/unclassified/69/meralco-doc-69f1b65b2efc9062.pdf?v=1788353784"
   }
 }
 ```

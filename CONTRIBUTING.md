@@ -39,13 +39,13 @@ pipenv run test
 - **Update the CHANGELOG.** If your change is user-facing, add an entry under `[Unreleased]` in `CHANGELOG.md`.
 - **Don't bump the version.** Version bumps are handled by the maintainer during release.
 
-## MERALCO PDF URL Pattern Changes
+## MERALCO Rates Archive Changes
 
-MERALCO hosts residential bills PDFs on S3. If the URL pattern changes:
+MERALCO lists the residential bills PDFs on its [rates archive page](https://www.meralco.com.ph/governance/regulatory/rates-archive). The file names are not predictable, so the parser reads the links from the page: entries with `data-category="typical-consumption-level"`, matched to a month by their link text (`December 2026`). If the page changes:
 
-1. Check for the current PDF at `https://meralcomain.s3.ap-southeast-1.amazonaws.com/`
-2. Update `get_pdf_url()` in `src/parser.py`
-3. Include the old and new patterns in your PR description
+1. Check the markup of a "Typical Consumption Level" entry on the archive page
+2. Update `_RatesArchiveParser` in `src/parser.py` and `tests/fixtures/rates_archive.html`
+3. Include the old and new markup in your PR description
 
 If the PDF table structure changes (e.g. different row labels or column layout), update `parse_residential_bills()` in `src/parser.py`.
 
